@@ -1,0 +1,9 @@
+# Uniswap pool capital efficiency
+
+Script that queries the Uniswap v4 ETH/USDC pool on mainnet, grabs the live tick/price + active liquidity, then simulates a bunch of LP ranges around the current price (0.5%, 1%, 2%, 5%, 10%).The efficiency means how much depth are we getting for the capital compared if we would use full range.
+
+```bash
+forge script script/QueryV4Pool.s.sol:QueryV4EfficiencyMulti \
+    --rpc-url "https://eth-mainnet.g.alchemy.com/v2/<YOUR_API_KEY>" \
+    -vvv
+```
