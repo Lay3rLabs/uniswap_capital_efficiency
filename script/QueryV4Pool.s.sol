@@ -13,6 +13,11 @@ interface IStateView {
     function getLiquidity(bytes32 poolId) external view returns (uint128 liquidity);
 }
 
+interface IERC20 {
+    function decimals() external view returns (uint8);
+    function symbol() external view returns (string memory);
+}
+
 /// @notice 512-bit mulDiv (Uniswap-style)
 library FullMath {
     function mulDiv(uint256 a, uint256 b, uint256 denominator) internal pure returns (uint256 result) {
@@ -155,19 +160,9 @@ library LiquidityAmounts {
 }
 
 contract QueryV4EfficiencyMulti is Script {
-    // Uniswap v4 Mainnet StateView
-    address internal constant STATE_VIEW = 0x7fFE42C4a5DEeA5b0feC41C94C136Cf115597227;
-
-    // PoolId: ETH/USDC v4 pool you linked
-    bytes32 internal constant POOL_ID =
-        0xdce6394339af00981949f5f3baf27e3610c76326a700af57e4b3e3ae4977f78d;
-
     uint256 internal constant Q192 = 2 ** 192;
-
-    // Decimal scaling for USDC/WETH
-    uint8 internal constant TOKEN0_DECIMALS = 6;   // USDC
-    uint8 internal constant TOKEN1_DECIMALS = 18;  // WETH
-    uint256 internal constant DECIMALS_FACTOR = 10 ** (TOKEN1_DECIMALS - TOKEN0_DECIMALS); // 1e12
+    uint256 internal constant NOTIONAL0 = 10_000;
+    address internal constant STATE_VIEW = 0x7fFE42C4a5DEeA5b0feC41C94C136Cf115597227;
 
     struct PoolState {
         uint160 sqrtPriceX96;
@@ -175,19 +170,33 @@ contract QueryV4EfficiencyMulti is Script {
         uint256 price1Per0X192;
         uint256 notional0;
         int24 tickSpacing;
-        uint256 currentUsdcPerEth_1e18;
+        uint256 currentPrice_1e18;
+        uint8 token0Decimals;
+        uint8 token1Decimals;
+        string symbol0;
+        string symbol1;
     }
 
-    function run() external {
+    function run(bytes32 poolId, address tokenA, address tokenB) external {
+        // Sort tokens by address (Uniswap convention)
+        (address token0, address token1) = tokenA < tokenB ? (tokenA, tokenB) : (tokenB, tokenA);
+
         PoolState memory ps;
+        ps.token0Decimals = IERC20(token0).decimals();
+        ps.token1Decimals = IERC20(token1).decimals();
+        ps.symbol0 = IERC20(token0).symbol();
+        ps.symbol1 = IERC20(token1).symbol();
+
+        console2.log("Token0:", ps.symbol0, ps.token0Decimals);
+        console2.log("Token1:", ps.symbol1, ps.token1Decimals);
 
         {
             IStateView sv = IStateView(STATE_VIEW);
             uint24 protocolFee;
             uint24 lpFee;
             uint128 activeL;
-            (ps.sqrtPriceX96, ps.tick, protocolFee, lpFee) = sv.getSlot0(POOL_ID);
-            activeL = sv.getLiquidity(POOL_ID);
+            (ps.sqrtPriceX96, ps.tick, protocolFee, lpFee) = sv.getSlot0(poolId);
+            activeL = sv.getLiquidity(poolId);
 
             console2.log("=== Uniswap v4 Pool ===");
             console2.log("tick:", int256(ps.tick));
@@ -196,15 +205,15 @@ contract QueryV4EfficiencyMulti is Script {
         }
 
         ps.price1Per0X192 = uint256(ps.sqrtPriceX96) * uint256(ps.sqrtPriceX96);
-        ps.currentUsdcPerEth_1e18 = _usdcPerEthFromSqrtPriceX96(ps.sqrtPriceX96);
+        ps.currentPrice_1e18 = _token0PerToken1(ps.sqrtPriceX96, ps.token0Decimals, ps.token1Decimals);
 
-        console2.log("Current price USDC/ETH:", ps.currentUsdcPerEth_1e18 / 1e18);
+        console2.log("Current price:", ps.currentPrice_1e18 / 1e18);
         console2.log("");
 
-        ps.notional0 = _envOrDefaultUint("NOTIONAL0", 10_000e6);
+        ps.notional0 = NOTIONAL0 * (10 ** ps.token0Decimals);
         ps.tickSpacing = _envOrDefaultInt24("TICK_SPACING", 60);
 
-        console2.log("Position size USDC:", ps.notional0 / 1e6);
+        console2.log("Position size (token0):", NOTIONAL0);
         console2.log("");
 
         console2.log("=== Range simulations (around current tick) ===");
@@ -240,10 +249,8 @@ contract QueryV4EfficiencyMulti is Script {
         uint160 sqrtUpper = TickMath.getSqrtRatioAtTick(tickUpper);
 
         // Price at boundaries
-        uint256 priceLower_1e18 = _usdcPerEthFromSqrtPriceX96(sqrtLower);
-        uint256 priceUpper_1e18 = _usdcPerEthFromSqrtPriceX96(sqrtUpper);
-        int256 pctLower_1e4 = _pctDiff_1e4(priceLower_1e18, ps.currentUsdcPerEth_1e18);
-        int256 pctUpper_1e4 = _pctDiff_1e4(priceUpper_1e18, ps.currentUsdcPerEth_1e18);
+        uint256 priceLower_1e18 = _token0PerToken1(sqrtLower, ps.token0Decimals, ps.token1Decimals);
+        uint256 priceUpper_1e18 = _token0PerToken1(sqrtUpper, ps.token0Decimals, ps.token1Decimals);
 
         bool inRangeNow = (tickLower <= ps.tick) && (ps.tick < tickUpper);
 
@@ -255,7 +262,7 @@ contract QueryV4EfficiencyMulti is Script {
 
         // value in token0 raw:
         // token0 value = amount0 + amount1 / (token1/token0)
-        uint256 a1_as0_unit = _token1ToToken0(a1_unit, ps.price1Per0X192);
+        uint256 a1_as0_unit = _token1ToToken0(a1_unit, ps.price1Per0X192, ps.token0Decimals, ps.token1Decimals);
         uint256 value0_per_unit = a0_unit + a1_as0_unit;
 
         if (value0_per_unit == 0) {
@@ -274,7 +281,7 @@ contract QueryV4EfficiencyMulti is Script {
         (uint256 amt0, uint256 amt1) =
             LiquidityAmounts.getAmountsForLiquidity(ps.sqrtPriceX96, sqrtLower, sqrtUpper, L_target);
 
-        uint256 amt1_as0 = _token1ToToken0(amt1, ps.price1Per0X192);
+        uint256 amt1_as0 = _token1ToToken0(amt1, ps.price1Per0X192, ps.token0Decimals, ps.token1Decimals);
         uint256 rangeValue0 = amt0 + amt1_as0;
 
         // Full range for same L
@@ -284,37 +291,35 @@ contract QueryV4EfficiencyMulti is Script {
         (uint256 fr0, uint256 fr1) =
             LiquidityAmounts.getAmountsForLiquidity(ps.sqrtPriceX96, sqrtMin, sqrtMax, L_target);
 
-        uint256 fr1_as0 = _token1ToToken0(fr1, ps.price1Per0X192);
+        uint256 fr1_as0 = _token1ToToken0(fr1, ps.price1Per0X192, ps.token0Decimals, ps.token1Decimals);
         uint256 fullRangeValue0 = fr0 + fr1_as0;
 
         uint256 eff_1e18 = FullMath.mulDiv(fullRangeValue0, 1e18, rangeValue0);
 
-        // Output - compute everything first
-        uint256 pL = priceLower_1e18 / 1e18;
-        uint256 pU = priceUpper_1e18 / 1e18;
-        uint256 usdcAmt = amt0 / 1e6;
-        uint256 ethAmt = amt1 / 1e18;
-        uint256 totalUsd = rangeValue0 / 1e6;
+        // Output
+        uint256 dec0Scale = 10 ** ps.token0Decimals;
+        uint256 dec1Scale = 10 ** ps.token1Decimals;
+
+        uint256 pLow = priceLower_1e18 / 1e18;
+        uint256 pHigh = priceUpper_1e18 / 1e18;
+        uint256 a0 = amt0 / dec0Scale;
+        uint256 a1 = amt1 / dec1Scale;
         uint256 eff = eff_1e18 / 1e18;
 
         console2.log("----------------------------------------");
         console2.log("Range:", label);
-        console2.log("price low:", pL);
-        console2.log("price high:", pU);
+        console2.log("price range:", pLow, pHigh);
         console2.log("in range:", inRangeNow);
-        console2.log("USDC:", usdcAmt);
-        console2.log("ETH:", ethAmt);
-        console2.log("total USDC:", totalUsd);
-        console2.log("efficiency x:", eff);
+        console2.log(ps.symbol0, a0);
+        console2.log(ps.symbol1, a1);
+        console2.log("capital efficiency:", eff);
     }
 
     // ---------------- price helpers ----------------
-    function _usdcPerEthFromSqrtPriceX96(uint160 sqrtPriceX96) internal pure returns (uint256 usdcPerEth_1e18) {
-        // This pool: token0=WETH(18dec), token1=USDC(6dec)
-        // price1Per0X192 = USDC_raw/WETH_raw in Q192
-        // To get USDC_human per ETH_human, multiply by 10^(dec0-dec1) = 10^12
+    function _token0PerToken1(uint160 sqrtPriceX96, uint8, uint8) internal pure returns (uint256 price_1e18) {
+        // Returns token0 per token1 (e.g., USDC per ETH = ~3000) scaled by 1e18
         uint256 price1Per0X192 = uint256(sqrtPriceX96) * uint256(sqrtPriceX96);
-        usdcPerEth_1e18 = FullMath.mulDiv(price1Per0X192, 1e30, Q192);
+        price_1e18 = FullMath.mulDiv(price1Per0X192, 1e30, Q192);
     }
 
     function _pctDiff_1e4(uint256 x_1e18, uint256 base_1e18) internal pure returns (int256) {
@@ -331,13 +336,19 @@ contract QueryV4EfficiencyMulti is Script {
     }
 
     // ---------------- decimal conversion helper ----------------
-    function _token1ToToken0(uint256 amount1Raw, uint256 price1Per0X192) internal pure returns (uint256) {
+    function _token1ToToken0(uint256 amount1Raw, uint256 price1Per0X192, uint8 dec0, uint8 dec1) internal pure returns (uint256) {
         // price1Per0X192 = (token1_raw / token0_raw) in Q192
         // token0_raw per token1_raw = Q192 / price1Per0X192
-        // Then adjust for decimal difference (token1=18, token0=6):
+        // Then adjust for decimal difference:
         // amount0_raw = amount1_raw * (token0_raw/token1_raw) / 10^(dec1-dec0)
         uint256 token0PerToken1RawX192 = FullMath.mulDiv(Q192, Q192, price1Per0X192);
-        return FullMath.mulDiv(amount1Raw, token0PerToken1RawX192, Q192) / DECIMALS_FACTOR;
+        uint256 decimalsFactor = 10 ** (dec1 > dec0 ? dec1 - dec0 : 0);
+        if (dec1 > dec0) {
+            return FullMath.mulDiv(amount1Raw, token0PerToken1RawX192, Q192) / decimalsFactor;
+        } else {
+            uint256 invFactor = 10 ** (dec0 - dec1);
+            return FullMath.mulDiv(amount1Raw, token0PerToken1RawX192, Q192) * invFactor;
+        }
     }
 
     // ---------------- snapping helpers ----------------
@@ -365,14 +376,6 @@ contract QueryV4EfficiencyMulti is Script {
     }
 
     // ---------------- env helpers ----------------
-    function _envOrDefaultUint(string memory key, uint256 defaultValue) internal returns (uint256) {
-        try this._readEnvUint(key) returns (uint256 v) {
-            return v;
-        } catch {
-            return defaultValue;
-        }
-    }
-
     function _envOrDefaultInt24(string memory key, int24 defaultValue) internal returns (int24) {
         try this._readEnvInt(key) returns (int256 v) {
             require(v >= type(int24).min && v <= type(int24).max, "env int24 overflow");
@@ -382,12 +385,7 @@ contract QueryV4EfficiencyMulti is Script {
         }
     }
 
-    function _readEnvUint(string memory key) external returns (uint256) {
-        return vm.envUint(key);
-    }
-
-    function _readEnvInt(string memory key) external returns (int256) {
+    function _readEnvInt(string memory key) external view returns (int256) {
         return vm.envInt(key);
     }
 }
-
